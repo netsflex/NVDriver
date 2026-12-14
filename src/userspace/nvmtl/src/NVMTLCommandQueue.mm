@@ -157,11 +157,12 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
 }
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
-    [_residencySets addObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_residencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
@@ -172,19 +173,21 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_residencySets addObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_residencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
-    [_residencySets removeObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_residencySets removeObject:static_cast<NVMTLResidencySet *>(unwrapped)];
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
@@ -195,11 +198,27 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_residencySets removeObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_residencySets removeObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
+}
+
+- (void)addInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self addResidencySet:residencySet];
+}
+- (void)addInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                           count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self addResidencySets:residencySets count:count];
+}
+- (void)removeInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self removeResidencySet:residencySet];
+}
+- (void)removeInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                              count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self removeResidencySets:residencySets count:count];
 }
 
 - (BOOL)hasResidencySets {
@@ -372,7 +391,7 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count {
     std::lock_guard<std::mutex> lock(_queueLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        id<MTLCommandBuffer> cb = commandBuffers[i];
+        id cb = nvmtlUnwrapProxy(commandBuffers[i]);
         if (cb && [cb isKindOfClass:[NVMTLCommandBuffer class]]) {
             NVMTLCommandBuffer *nvCb = static_cast<NVMTLCommandBuffer *>(cb);
             if (![nvCb prepareForHardwareSubmissionLockedOnQueue:self]) {
@@ -435,6 +454,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     BOOL _needSysmemWrite;
     BOOL _pbOverflowError;
     BOOL _computePipelineError;
+    NSString *_replayErrorMessage;
     NVMTLEncoderKind _lastEncoderKind;
     std::mutex _releaseLock;
     BOOL _resourcesReleased;
@@ -467,6 +487,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (NVMTLCommandQueue *)nvQueue {
     return _nvQueue;
 }
+- (BOOL)needSysmemWrite {
+    return _needSysmemWrite;
+}
 - (NVMTLPushBuf *)pushBuffer {
     if (!_pb.base) {
         [self allocateFreshPushSlabForDwords:0u];
@@ -481,6 +504,11 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 - (void)markPushBufferError {
     _pbOverflowError = YES;
+}
+- (void)markReplayError:(NSString *)message {
+    if (!_replayErrorMessage) {
+        _replayErrorMessage = message ? [message copy] : @"Metal 4 command replay error";
+    }
 }
 - (void)keepSampler:(id<MTLSamplerState>)sampler {
     if (sampler && _retainedObjects.lastObject != sampler)
@@ -516,13 +544,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     if (!_cbResidencySets) {
         _cbResidencySets = [[NSMutableArray alloc] initWithCapacity:4];
     }
-    [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
@@ -534,10 +563,19 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         _cbResidencySets = [[NSMutableArray alloc] initWithCapacity:count];
     }
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
+}
+
+- (void)useInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self useResidencySet:residencySet];
+}
+- (void)useInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                           count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self useResidencySets:residencySets count:count];
 }
 
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
@@ -602,6 +640,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _needSysmemWrite = NO;
     _pbOverflowError = NO;
     _computePipelineError = NO;
+    _replayErrorMessage = nil;
     _blitByteVolume = 0u;
     memset(_trackedResCache, 0, sizeof(_trackedResCache));
 
@@ -670,6 +709,11 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     // command buffers parked in an undrained autoreleasepool do not pin VRAM or host RAM.
     [self releaseTransientAndRetainedResources];
     NSError *effError = error;
+    if (!effError && _replayErrorMessage) {
+        effError = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                       code:MTLCommandBufferErrorInternal
+                                   userInfo:@{NSLocalizedDescriptionKey : _replayErrorMessage}];
+    }
     if (!effError && _pbOverflowError && !_computePipelineError) {
         effError =
             [NSError errorWithDomain:MTLCommandBufferErrorDomain
@@ -683,6 +727,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
                             userInfo:@{NSLocalizedDescriptionKey : @"No valid compute pipeline variant for dispatch"}];
     }
     _computePipelineError = NO;
+    _replayErrorMessage = nil;
     [super didCompleteWithStartTime:startTime endTime:endTime error:effError];
 }
 
@@ -830,10 +875,15 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
                     _needSysmemWrite = YES;
             }
         }
+        NSArray<NVMTLTexture *> *extraBackings = [nvHeap depthPteBackingsSnapshot];
+        for (NVMTLTexture *bk in extraBackings) {
+            [self addResourceToActiveSegment:bk storage:storage access:access];
+        }
     }
 }
 
 - (void)trackResource:(nullable id)resource access:(uint32_t)access {
+    resource = nvmtlUnwrapProxy(resource);
     if (!resource) {
         return;
     }
@@ -885,8 +935,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             [self trackResource:root.backingBuffer access:reqAcc];
         } else if (root.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(root.parentHeap) access:reqAcc];
+            if (root.depthPteBacking) {
+                [self addResourceToActiveSegment:root.depthPteBacking storage:storage access:reqAcc];
+            }
         } else {
             [self addResourceToActiveSegment:root storage:storage access:reqAcc];
+            if (root.subRectShadowTex) {
+                [self addResourceToActiveSegment:root.subRectShadowTex storage:storage access:reqAcc];
+            }
             if (!root.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
                     _needSysmemRead = YES;
@@ -1026,6 +1082,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _pendingGpfifo.push_back(entry);
 
     _flushedDwords = totalDw;
+    _computeHazardState.gdqHeadVa = 0u;
     if (_pb.limit - _pb.cur < 4096) {
         [self allocateFreshPushSlabForDwords:0u];
     }
@@ -1172,6 +1229,42 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _computeHazardState.resetAll();
 }
 
+- (void)trackPendingResidencySets {
+    if (_trackedResidencySets) {
+        return;
+    }
+    _trackedResidencySets = YES;
+    auto trackSet = ^(NVMTLResidencySet *rs) {
+        if (!rs) {
+            return;
+        }
+        for (id rawAlloc in [rs committedAllocationsSnapshot]) {
+            id alloc = nvmtlUnwrapProxy(rawAlloc);
+            if (!alloc) {
+                continue;
+            }
+            [self trackResource:alloc access:kNVMTLResAccessReadWrite];
+        }
+    };
+    if ([_nvDevice hasActiveResidencySets]) {
+        NSArray<NVMTLResidencySet *> *dSets = [_nvDevice activeResidencySetsSnapshot];
+        for (NVMTLResidencySet *rs in dSets) {
+            trackSet(rs);
+        }
+    }
+    if ([_nvQueue hasResidencySets]) {
+        NSArray<NVMTLResidencySet *> *qSets = [_nvQueue residencySetsSnapshot];
+        for (NVMTLResidencySet *rs in qSets) {
+            trackSet(rs);
+        }
+    }
+    if (_cbResidencySets) {
+        for (NVMTLResidencySet *rs in _cbResidencySets) {
+            trackSet(rs);
+        }
+    }
+}
+
 - (void)flushPendingGpfifoToStorage {
     [self flushPushBufferToGpfifoWithSync:NO];
     if (_pendingGpfifo.empty()) {
@@ -1184,25 +1277,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
-
-    if (!_trackedResidencySets) {
-        _trackedResidencySets = YES;
-        if ([_nvQueue hasResidencySets]) {
-            NSArray<NVMTLResidencySet *> *qSets = [_nvQueue residencySetsSnapshot];
-            for (NVMTLResidencySet *rs in qSets) {
-                for (id alloc in [rs committedAllocationsSnapshot]) {
-                    [self trackResource:alloc access:kNVMTLResAccessReadWrite];
-                }
-            }
-        }
-        if (_cbResidencySets) {
-            for (NVMTLResidencySet *rs in _cbResidencySets) {
-                for (id alloc in [rs committedAllocationsSnapshot]) {
-                    [self trackResource:alloc access:kNVMTLResAccessReadWrite];
-                }
-            }
-        }
-    }
+    [self trackPendingResidencySets];
 
     // An event can split one command buffer into segments with different scratch requirements.
     NVMTLSlmAllocation slm {};
@@ -1253,7 +1328,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 
 - (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue {
-    if (_pbOverflowError || _computePipelineError || !queue) {
+    if (_pbOverflowError || _computePipelineError || _replayErrorMessage != nil || !queue) {
         return NO;
     }
     if (_packets.empty()) {
@@ -1465,6 +1540,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     // Flush and close any open vendor segment before MTLIOAccelCommandBuffer emits its own event segment.
+    [self trackPendingResidencySets];
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     [super encodeSignalEvent:event value:value];
@@ -1500,18 +1576,46 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 
 - (void)commitAndReset {
+    [self trackPendingResidencySets];
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     [super commitAndReset];
 }
 
 - (void)commit {
+    [self trackPendingResidencySets];
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     if (_nvDevice && !_countedInFlight.exchange(true, std::memory_order_acq_rel)) {
         [_nvDevice commandBufferDidCommit];
     }
     [super commit];
+}
+
+- (void)nvEncodeTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier {
+    if (reportVa == 0u) {
+        return;
+    }
+    if (res) {
+        [self trackResource:res access:kNVMTLResAccessWrite];
+    }
+    nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [self ensurePushSpaceDwords:16u], reportVa, barrier ? true : false);
+}
+
+- (void)nvEncodeResolveTimestampsFromVa:(uint64_t)srcVa
+                                   toVa:(uint64_t)dstVa
+                                  count:(uint32_t)count
+                             backingRes:(nullable id)srcRes {
+    if (srcVa == 0u || dstVa == 0u || count == 0u) {
+        return;
+    }
+    [self markUsedGraphicsEngine];
+    if (srcRes) {
+        [self trackResource:srcRes access:kNVMTLResAccessRead];
+    }
+    NVMTLPushBuf *pb = [self ensurePushSpaceDwords:32u];
+    nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+    nvmtl_emit_resolve_timestamps(_nvDevice.hwInfo, pb, srcVa, dstVa, count);
 }
 
 @end
