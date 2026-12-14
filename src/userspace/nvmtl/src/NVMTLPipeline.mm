@@ -580,6 +580,15 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 - (NSArray<id<MTLBinding>> *)bindings {
     return static_cast<NSArray<id<MTLBinding>> *>(_arguments);
 }
+- (NSArray *)builtInArguments {
+    return @[];
+}
+- (nullable NSArray *)constantSamplerUniqueIdentifiers {
+    return nil;
+}
+- (nullable NSArray *)constantSamplerDescriptors {
+    return nil;
+}
 - (nullable NSDictionary *)performanceStatistics {
     return nil;
 }
@@ -638,6 +647,12 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return @[];
 }
 - (NSArray<id<MTLBinding>> *)meshBindings {
+    return @[];
+}
+- (NSArray *)vertexBuiltInArguments {
+    return @[];
+}
+- (NSArray *)fragmentBuiltInArguments {
     return @[];
 }
 - (nullable NSDictionary *)performanceStatistics {
