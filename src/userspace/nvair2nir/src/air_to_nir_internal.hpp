@@ -146,6 +146,8 @@ struct AggLeafMeta {
     uint32_t samp_slot = kInvalidId;
     bool has_addrspace = false;
     bool is_readonly = false;
+    bool is_root_handle_array = false;
+    bool root_handle_array_is_sampler = false;
     StageInRef stage_in {};
 };
 
@@ -211,6 +213,12 @@ struct AirToNirConverter {
     };
 
     std::unordered_map<uint32_t, HwCbufPtr> hw_cbuf_ptrs;
+
+    struct RootHandleArrayPtr {
+        bool is_sampler = false;
+    };
+
+    std::unordered_map<uint32_t, RootHandleArrayPtr> root_handle_array_ptrs;
 
     std::unordered_map<uint32_t, uint32_t> handle_tex_slot;
 
@@ -485,6 +493,9 @@ struct AirToNirConverter {
         if (m.samp_slot != kInvalidId) {
             handle_samp_slot[vid] = m.samp_slot;
         }
+        if (m.is_root_handle_array) {
+            root_handle_array_ptrs[vid] = RootHandleArrayPtr {m.root_handle_array_is_sampler};
+        }
         if (m.stage_in.var) {
             stage_in_vars[vid] = m.stage_in;
         }
@@ -507,6 +518,12 @@ struct AirToNirConverter {
         }
         if (a.samp_slot == b_meta.samp_slot) {
             out.samp_slot = a.samp_slot;
+        }
+        if (a.is_root_handle_array &&
+            b_meta.is_root_handle_array &&
+            a.root_handle_array_is_sampler == b_meta.root_handle_array_is_sampler) {
+            out.is_root_handle_array = true;
+            out.root_handle_array_is_sampler = a.root_handle_array_is_sampler;
         }
         if (a.stage_in.var &&
             a.stage_in.var == b_meta.stage_in.var &&
@@ -639,6 +656,12 @@ struct AirToNirConverter {
     nir_def *lower_cast(CastKind ck, nir_def *src, uint32_t dst_ty, uint32_t src_ty = kInvalidId);
     nir_def *lower_cmp(uint32_t pred, bool is_fcmp, nir_def *lhs, nir_def *rhs);
     bool resolve_const_global_ptr(uint32_t vid, ConstGlobalPtr &out) const;
+    nir_def *emit_load_root_handle_array(const RootHandleArrayPtr &ha,
+                                         nir_def *llvm_off,
+                                         unsigned comps,
+                                         unsigned bits,
+                                         uint32_t result_val = kInvalidId,
+                                         uint32_t *out_const_slot = nullptr);
     nir_def *lower_gep(const AirInst &inst);
     void lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc);
     bool lower_graphics_call(const AirInst &inst, const std::string &cname);

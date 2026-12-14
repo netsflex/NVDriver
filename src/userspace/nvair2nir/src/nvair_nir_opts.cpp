@@ -886,11 +886,20 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
     if (out_smem_scratch_per_thread) {
         *out_smem_scratch_per_thread = 0u;
     }
-    // Target >= 8 resident warps/SM across Turing..Blackwell and stay within NAK's u16 shared_size limit.
+    // On SM80+/Ada, SMEM and L1 data cache share the same 128 KiB SRAM per SM.
+    // Lowering >=128B per-thread scratch (e.g. BVH stacks) into SMEM shrinks L1 cache and
+    // cuts warp occupancy. Cap SM80+ SMEM scratch at 64B/thread by default (NVMTL_MAX_SMEM_SCRATCH).
     const uint32_t sm_max_smem = (dev.sm_smem_size_count > 0u)
                                      ? static_cast<uint32_t>(dev.sm_smem_sizes_kB[dev.sm_smem_size_count - 1u]) * 1024u
                                      : 65536u;
-    const uint32_t max_frame_bytes = std::min<uint32_t>(1024u, ((sm_max_smem / 8u) / 32u) & ~3u);
+    const uint32_t warp_divisor = (sm_max_smem >= 98304u) ? 6u : 8u;
+    uint32_t max_frame_bytes =
+        (dev.sm >= 80u) ? 64u : std::min<uint32_t>(1024u, ((sm_max_smem / warp_divisor) / 32u) & ~3u);
+    if (const char *capEnv = std::getenv("NVMTL_MAX_SMEM_SCRATCH")) {
+        if (capEnv[0] != '\0') {
+            max_frame_bytes = static_cast<uint32_t>(std::strtoul(capEnv, nullptr, 0));
+        }
+    }
     if (!nir ||
         nir->info.stage != MESA_SHADER_COMPUTE ||
         nir->scratch_size == 0u ||

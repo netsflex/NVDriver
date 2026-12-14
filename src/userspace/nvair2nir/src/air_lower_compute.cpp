@@ -2154,7 +2154,8 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         nir_def *res = nullptr;
         if (m.find("divide.") == 0) {
             nir_def *num = arg(0), *den = arg(1);
-            if (is_fast_call && num->bit_size <= 32u) {
+            // Never lower f16 divide to f16 frcp: |den| < 1.53e-5 overflows half frcp to +INF (0 * +INF = NaN).
+            if (is_fast_call && num->bit_size == 32u) {
                 res = nir_fmul(&b, num, nir_frcp(&b, den));
             } else {
                 res = nir_fdiv(&b, num, den);
