@@ -170,6 +170,10 @@ struct NVRMChannelHandle {
     uint32_t engineType;
     uint32_t priorityLevel;
     NvU32 nvEngine;
+
+    // NV50_MEMORY_VIRTUAL owns the reservation. Mapping through the generic
+    // NV01 context would allocate the same VA again instead of reusing it.
+    NvHandle pushbufDmaHandle() const { return hPushbufVirt ? hPushbufVirt : hVirtCtx; }
 };
 
 namespace NVRMOpenRegistry {
@@ -2616,6 +2620,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
         virtAlloc.type = NVOS32_TYPE_IMAGE;
         virtAlloc.size = totalPbBytes;
         virtAlloc.alignment = kExtendedBaseAlign;
+        virtAlloc.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
         virtAlloc.hVASpace = hVaspace;
         virtAlloc.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
         if (rmAllocObj(hClient, hDevice, ch->hPushbufVirt, NV50_MEMORY_VIRTUAL, &virtAlloc, sizeof(virtAlloc)) ==
@@ -2630,8 +2635,9 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     if (pbGpuVa != 0) {
         pbMapFlags |= DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
     }
-    st = rmMapMemDma(hClient, hDevice, hVirtCtx, ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
+    st = rmMapMemDma(hClient, hDevice, ch->pushbufDmaHandle(), ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
     if (st != NV_OK) {
+        NVRM_LOG("rmChannelAlloc: pushbuffer DMA map failed (reserved=%u, status=0x%x)", ch->hPushbufVirt != 0, st);
         rmChannelFree(adapter, ch);
         return kIOReturnIOError;
     }
@@ -2711,7 +2717,7 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
             rmFreeObj(hClient, hDevice, ch->hUserdMem);
         }
         if (ch->pushbufBaseGpuVa != 0) {
-            rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, ch->hPushbufMem, 0, ch->pushbufBaseGpuVa);
+            rmUnmapMemDma(hClient, hDevice, ch->pushbufDmaHandle(), ch->hPushbufMem, 0, ch->pushbufBaseGpuVa);
         }
         if (ch->hPushbufVirt != 0) {
             rmFreeObj(hClient, hDevice, ch->hPushbufVirt);
