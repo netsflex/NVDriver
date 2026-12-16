@@ -1178,6 +1178,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     BOOL _hasCustomSampleLocs;
     uint32_t _customSampleLocs[4];
     NSMutableArray *_detachedResources;
+    std::vector<uint32_t> _detachedAccess;
     NSMutableArray<NVMTLBuffer *> *_detachedSlabs;
     uint8_t *_detSlabCpu;
     uint64_t _detSlabGpu;
@@ -1515,10 +1516,25 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         return;
     }
     [_detachedResources addObject:resource];
+    _detachedAccess.push_back(access);
 }
 
 - (void)trackRes:(nullable id)resource {
     [self trackRes:resource access:kNVMTLResAccessReadWrite];
+}
+
+// A sampled IOSurface must not be dirtied by a read-only draw: the next
+// CPU lock with kIOSurfaceLockAvoidSync can otherwise fail. Keep unknown
+// and potentially writable bindings conservative.
+- (void)trackBoundTexture:(nullable id<MTLTexture>)texture {
+    if (!texture) {
+        return;
+    }
+    const MTLTextureUsage usage = texture.usage;
+    constexpr NSUInteger allowed = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                                   MTLTextureUsagePixelFormatView;
+    const bool readOnly = (usage & MTLTextureUsageShaderRead) && !(usage & ~allowed);
+    [self trackRes:texture access:readOnly ? kNVMTLResAccessRead : kNVMTLResAccessReadWrite];
 }
 
 - (void)trackHeapRes:(nullable id<MTLHeap>)heap {
@@ -1728,13 +1744,16 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (_detReqSlm > 0u || _detReqCrs > 0u) {
         [commandBuffer recordSlmForBytesPerLane:_detReqSlm crsBytesPerWarp:_detReqCrs];
     }
+    size_t index = 0u;
     for (id res in _detachedResources) {
         if ([res isKindOfClass:[NVMTLSamplerState class]])
             [commandBuffer keepSampler:res];
         else
-            [commandBuffer trackResource:res];
+            [commandBuffer trackResource:res access:_detachedAccess[index]];
+        ++index;
     }
     [_detachedResources removeAllObjects];
+    _detachedAccess.clear();
     if (_detachedSlabs.count > 0u) {
         [commandBuffer adoptTransientSlabs:_detachedSlabs];
         [_detachedSlabs removeAllObjects];
@@ -2820,7 +2839,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture access:kNVMTLResAccessRead];
+    [self trackBoundTexture:texture];
     _vsTexObjs[index] = texture;
     if (texture && [texture isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *root = static_cast<NVMTLTexture *>(texture).rootTexture;
@@ -2857,7 +2876,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (!_isDetached)
         [_cmdBuf keepSampler:sampler];
     else if (sampler && _detachedResources.lastObject != sampler)
-        [_detachedResources addObject:sampler];
+        [self trackRes:sampler access:kNVMTLResAccessRead];
 }
 
 - (uint32_t)bindSampler:(nullable id<MTLSamplerState>)sampler {
@@ -3027,7 +3046,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture access:kNVMTLResAccessRead];
+    [self trackBoundTexture:texture];
     _fsTexObjs[index] = texture;
     bool aliasesRt = false;
     if (texture && [texture isKindOfClass:[NVMTLTexture class]]) {
@@ -3304,7 +3323,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture access:kNVMTLResAccessRead];
+    [self trackBoundTexture:texture];
     _objTexObjs[index] = texture;
     if (!_isDetached && _cmdBuf && texture && [texture isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *root = static_cast<NVMTLTexture *>(texture).rootTexture;
@@ -3450,7 +3469,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture access:kNVMTLResAccessRead];
+    [self trackBoundTexture:texture];
     _meshTexObjs[index] = texture;
     if (!_isDetached && _cmdBuf && texture && [texture isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *root = static_cast<NVMTLTexture *>(texture).rootTexture;
