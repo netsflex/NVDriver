@@ -11,6 +11,7 @@
 #import "nvmtl_private_abi.hpp"
 #include "nvmtl/nvmtl_hw.h"
 #include "nvair2nir/nvair2nir.h"
+#import <objc/message.h>
 
 #include <atomic>
 #include <mutex>
@@ -54,6 +55,28 @@
 static constexpr uint32_t kNVMTLResAccessWrite = 0x1u;
 static constexpr uint32_t kNVMTLResAccessRead = 0x2u;
 static constexpr uint32_t kNVMTLResAccessReadWrite = 0x3u;
+
+// Unwrap MetalTools / Metal API Validation / Shader Validation proxy wrappers (MTLToolsObject /
+// MTLDebug* / MTLGPUDebug*) to the underlying NVMTL* object. Safe for nested wrappers.
+static inline id _Nullable nvmtlUnwrapProxy(id _Nullable obj) {
+    if (!obj) {
+        return nil;
+    }
+    static SEL sBaseSel = sel_registerName("baseObject");
+    for (int depth = 0; obj && depth < 8 && [obj respondsToSelector:sBaseSel]; ++depth) {
+        id inner = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(obj, sBaseSel);
+        if (!inner || inner == obj) {
+            break;
+        }
+        obj = inner;
+    }
+    return obj;
+}
+
+struct NVMTLDescCopySpan {
+    uint32_t offset;
+    uint32_t size;
+};
 
 struct NVMTLVaRange {
     uint64_t start;
@@ -269,12 +292,25 @@ struct NVMTLGpuSlabAlloc {
                                              buffer:(id<MTLBuffer>)buffer
                                              offset:(NSUInteger)offset
                                         bytesPerRow:(NSUInteger)bytesPerRow;
+- (NSUInteger)linearTextureAlignmentBytes;
+- (NSUInteger)deviceLinearTextureAlignmentBytes;
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor;
 - (nullable id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor;
 - (nullable id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor;
 - (nullable id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc
                                                         error:(NSError *_Nullable *_Nullable)error
     API_AVAILABLE(macos(15.0));
+- (BOOL)supportsResidencySets;
+- (void)registerActiveResidencySet:(NVMTLResidencySet *)residencySet;
+- (void)unregisterActiveResidencySet:(NVMTLResidencySet *)residencySet;
+- (BOOL)hasActiveResidencySets;
+- (NSArray<NVMTLResidencySet *> *)activeResidencySetsSnapshot NS_RETURNS_RETAINED;
+- (void)registerGpuVa:(uint64_t)gpuVa length:(uint64_t)length resource:(id)resource priority:(uint8_t)priority isHeap:(BOOL)isHeap;
+- (void)unregisterGpuVa:(uint64_t)gpuVa resource:(id)resource isHeap:(BOOL)isHeap;
+- (nullable id)resolveResourceForGpuVa:(uint64_t)gpuVa
+                             outOffset:(nullable uint64_t *)outOffset
+                    outRemainingLength:(nullable uint64_t *)outRemaining;
 - (nullable id<MTLFence>)newFence;
 - (nullable id)targetDeviceArchitecture;
 - (nullable id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:
@@ -500,6 +536,13 @@ struct NVMTLLinearShadowLayout {
                                                   levels:(NSRange)levelRange
                                                   slices:(NSRange)sliceRange
                                                  swizzle:(MTLTextureSwizzleChannels)swizzle;
+- (nullable NVMTLTexture *)ensureAlignedRenderTargetShadowTexture;
+@property(nonatomic, readonly, nullable) NVMTLTexture *subRectShadowTex;
+@property(nonatomic, readonly, nullable) NVMTLTexture *depthPteBacking;
+@property(nonatomic, readonly) uint64_t subRectBackingGpuVa;
+@property(nonatomic, readonly, nullable) const NVMTLTextureLayout *subRectBackingLayout;
+@property(nonatomic, assign) BOOL subRectShadowSynced;
+@property(nonatomic, assign) uint32_t subRectLastSeed;
 @end
 
 @interface NVMTLSamplerState : _MTLSamplerState
@@ -519,6 +562,7 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly, nullable) MTLIOAccelResource *backingResource;
 @property(nonatomic, readonly, nullable) void *backingCpuBase;
 @property(nonatomic, readonly) BOOL isVramBacked;
+@property(nonatomic, readonly) BOOL isCompressedVram;
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLHeapDescriptor *)descriptor;
 - (void)markDirtyRangeStart:(uint64_t)start length:(uint64_t)length;
@@ -528,6 +572,8 @@ struct NVMTLLinearShadowLayout {
                                        offset:(NSUInteger)offset;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset;
+- (void)registerDepthPteBacking:(NVMTLTexture *)tex;
+- (nullable NSArray<NVMTLTexture *> *)depthPteBackingsSnapshot;
 - (NSArray<id<MTLResource>> *)trackedResources;
 @end
 
@@ -549,6 +595,10 @@ struct NVMTLLinearShadowLayout {
 - (void)removeAllAllocations;
 - (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation API_AVAILABLE(macos(15.0));
 - (NSArray<id<MTLAllocation>> *)allAllocations API_AVAILABLE(macos(15.0));
+- (NSArray<id<MTLAllocation>> *)allCommittedAllocations API_AVAILABLE(macos(15.0));
+@property(nonatomic, assign) uint64_t currentGeneration;
+@property(nonatomic, assign) uint64_t expiredGeneration;
+- (uint64_t)generationForAllocation:(id<MTLAllocation>)allocation API_AVAILABLE(macos(15.0));
 - (void)commit;
 - (NSArray *)committedAllocationsSnapshot NS_RETURNS_RETAINED;
 @end
@@ -784,6 +834,7 @@ struct NVMTLStageHwCbufs {
     uint8_t num_cbufs;
     uint8_t slots[NV_MAX_HW_CBUFS];
     uint32_t max_bytes[NV_MAX_HW_CBUFS];
+    uint32_t hw_cbuf_only_slot_mask;
 };
 
 @interface NVMTLRenderPipelineState : _MTLRenderPipelineState
@@ -801,15 +852,30 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *fsHwCbufs;
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *objHwCbufs;
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *meshHwCbufs;
+@property(nonatomic, readonly) uint32_t vsActiveBufMask;
+@property(nonatomic, readonly) uint32_t fsActiveBufMask;
+@property(nonatomic, readonly) uint32_t vsWriteBufMask;
+@property(nonatomic, readonly) uint32_t fsWriteBufMask;
+@property(nonatomic, readonly) uint32_t objWriteBufMask;
+@property(nonatomic, readonly) uint32_t meshWriteBufMask;
+@property(nonatomic, readonly) const uint64_t *vsWriteTexMask;
+@property(nonatomic, readonly) const uint64_t *fsWriteTexMask;
+@property(nonatomic, readonly) const uint64_t *objWriteTexMask;
+@property(nonatomic, readonly) const uint64_t *meshWriteTexMask;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
+@property(nonatomic, readonly) BOOL hasStorageWrites;
+@property(nonatomic, readonly) BOOL hasIndirectArgBuf;
 @property(nonatomic, readonly) uint32_t maxSlmBytesPerLane;
 @property(nonatomic, readonly) uint32_t maxCrsBytesPerWarp;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) MTLRenderPipelineReflection *synthesizedReflection;
 @property(nonatomic, readonly) uint64_t reflectionUsageFlags;
+@property(nonatomic, strong, nullable) id originatingMTL4Descriptor;
+- (nullable MTLRenderPipelineReflection *)reflection;
 - (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (NVMTLRenderPipelineState *)icbNoHwCbufPipeline;
+- (NVMTLRenderPipelineState *)unalignedVariantForMaxBufferAlign:(uint8_t)align;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 - (const NVMTLRenderPipelineHW *)hwPipelineForObjectThreads:(MTLSize)objThreads
@@ -849,6 +915,7 @@ struct NVMTLStageHwCbufs {
 @end
 
 @interface NVMTLComputePipelineState : _MTLComputePipelineState
+@property(nonatomic, strong, nullable) MTLComputePipelineReflection *storedReflection;
 - (nullable MTLComputePipelineReflection *)reflectionWithOptions:(MTLPipelineOption)options;
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVAirShaderResult *airResult;
@@ -929,6 +996,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 @interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) NVMTLCommandQueue *nvQueue;
+@property(nonatomic, readonly) BOOL needSysmemWrite;
 
 - (nullable instancetype)initWithQueue:(NVMTLCommandQueue *)queue
                     retainedReferences:(BOOL)retainedReferences
@@ -944,6 +1012,30 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)markUsedGraphicsEngine;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;
+- (void)recordRenderWrittenVa:(uint64_t)va
+                         size:(uint64_t)size
+                        attVa:(uint64_t)attVa
+                       format:(uint32_t)format
+                          mip:(uint32_t)mip
+                        slice:(uint32_t)slice
+                         slot:(uint8_t)slot
+                   compressed:(BOOL)compressed;
+- (void)markPendingRenderHazardAll;
+- (void)resetPendingRenderHazards;
+- (BOOL)flushPendingRenderHazardForAttachmentVa:(uint64_t)va
+                                           size:(uint64_t)size
+                                          attVa:(uint64_t)attVa
+                                         format:(uint32_t)format
+                                            mip:(uint32_t)mip
+                                          slice:(uint32_t)slice
+                                           slot:(uint8_t)slot
+                                     compressed:(BOOL)compressed
+                                        pushBuf:(nullable NVMTLPushBuf *)pb;
+- (BOOL)flushPendingRenderHazardForVa:(uint64_t)va size:(uint64_t)size pushBuf:(nullable NVMTLPushBuf *)pb;
+- (BOOL)flushAllPendingRenderHazardsOnPushBuf:(nullable NVMTLPushBuf *)pb;
+- (uint32_t)lastBoundColorCount;
+- (void)setLastBoundColorCount:(uint32_t)count;
+- (BOOL)consumeRenderPassSkipCacheInvalidate;
 - (void)addBlitBytes:(uint64_t)bytes;
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0));
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
@@ -954,6 +1046,9 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)deferFreeTscSlot:(uint32_t)slot;
 - (void)markComputePipelineError;
 - (void)markPushBufferError;
+- (void)markReplayError:(NSString *)message;
+- (void)markHasBindlessOrUnknownWrite;
+- (void)trackPendingResidencySets;
 - (void)flushPushBufferToGpfifoWithSync:(BOOL)sync;
 - (void)appendIndirectPushGpuVa:(uint64_t)gpuVa dwordCount:(uint32_t)dwords syncWait:(BOOL)syncWait;
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp;
@@ -979,6 +1074,11 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)blitPassDescriptor;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
 - (void)commit;
+- (void)nvEncodeTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier;
+- (void)nvEncodeResolveTimestampsFromVa:(uint64_t)srcVa
+                                   toVa:(uint64_t)dstVa
+                                  count:(uint32_t)count
+                             backingRes:(nullable id)srcRes;
 @end
 
 @interface NVMTLRenderCommandEncoder : MTLIOAccelRenderCommandEncoder
@@ -995,6 +1095,31 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                             hasCustomSampleLocs:(BOOL)hasCustomSampleLocs
                                customSampleLocs:(nullable const uint32_t *)customSampleLocs;
 - (void)mergeIntoCommandBuffer:(NVMTLCommandBuffer *)commandBuffer;
+- (void)nvApplyRawBufferVa:(uint64_t)gpuVa
+                    length:(uint32_t)len
+           attributeStride:(NSUInteger)stride
+                   atIndex:(NSUInteger)index
+                     stage:(MTLRenderStages)stage;
+- (void)nvApplyRawTextureHandle:(uint32_t)ticHandle atIndex:(NSUInteger)index stage:(MTLRenderStages)stage;
+- (void)nvApplyRawSamplerHandle:(uint32_t)tscHandle atIndex:(NSUInteger)index stage:(MTLRenderStages)stage;
+- (void)nvDrawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                     indexCount:(NSUInteger)indexCount
+                      indexType:(MTLIndexType)indexType
+                  indexBufferVa:(uint64_t)idxVa
+              indexBufferLength:(NSUInteger)idxLen
+                  instanceCount:(NSUInteger)instanceCount
+                     baseVertex:(NSInteger)baseVertex
+                   baseInstance:(NSUInteger)baseInstance;
+- (void)nvDrawPrimitives:(MTLPrimitiveType)primitiveType indirectBufferVa:(uint64_t)indVa;
+- (void)nvDrawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                      indexType:(MTLIndexType)indexType
+                  indexBufferVa:(uint64_t)idxVa
+              indexBufferLength:(NSUInteger)idxLen
+               indirectBufferVa:(uint64_t)indVa;
+- (void)nvDrawMeshThreadgroupsWithIndirectBufferVa:(uint64_t)indVa
+                       threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+                         threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup;
+- (void)nvSampleTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier;
 @end
 
 @interface NVMTLParallelRenderCommandEncoder : MTLIOAccelParallelRenderCommandEncoder
@@ -1014,6 +1139,12 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                                   dispatchType:(MTLDispatchType)dispatchType;
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor;
+- (void)nvApplyRawBufferVa:(uint64_t)gpuVa length:(uint32_t)len atIndex:(NSUInteger)index;
+- (void)nvApplyRawTextureHandle:(uint32_t)ticHandle atIndex:(NSUInteger)index;
+- (void)nvApplyRawSamplerHandle:(uint32_t)tscHandle atIndex:(NSUInteger)index;
+- (void)nvDispatchThreadgroupsWithIndirectBufferVa:(uint64_t)indVa threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)nvSampleTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier;
+- (void)nvBarrierWithFullFlush;
 @end
 
 @interface NVMTLBinaryArchive : NSObject
@@ -1091,5 +1222,51 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(nullable MTLBlitPassDescriptor *)descriptor;
 @end
+
+#if defined(__MAC_26_0)
+API_AVAILABLE(macos(26.0))
+MTLSizeAndAlign NVMTLTensorSizeAndAlign(NVMTLDevice *device, MTLTensorDescriptor *descriptor);
+API_AVAILABLE(macos(26.0))
+id<MTLTensor> _Nullable NVMTLCreateTensorFromDevice(NVMTLDevice *device,
+                                                    MTLTensorDescriptor *descriptor,
+                                                    NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTLTensor> _Nullable NVMTLCreateTensorFromBuffer(NVMTLBuffer *buffer,
+                                                    MTLTensorDescriptor *descriptor,
+                                                    NSUInteger offset,
+                                                    NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CommandQueue> _Nullable NVMTL4CreateCommandQueue(NVMTLDevice *device,
+                                                        MTL4CommandQueueDescriptor *_Nullable descriptor,
+                                                        NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CommandAllocator> _Nullable NVMTL4CreateCommandAllocator(NVMTLDevice *device,
+                                                                MTL4CommandAllocatorDescriptor *_Nullable descriptor,
+                                                                NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CommandBuffer> _Nullable NVMTL4CreateCommandBuffer(NVMTLDevice *device);
+API_AVAILABLE(macos(26.0))
+id<MTL4ArgumentTable> _Nullable NVMTL4CreateArgumentTable(NVMTLDevice *device,
+                                                          MTL4ArgumentTableDescriptor *descriptor,
+                                                          NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4Compiler> _Nullable NVMTL4CreateCompiler(NVMTLDevice *device,
+                                                MTL4CompilerDescriptor *descriptor,
+                                                NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CounterHeap> _Nullable NVMTL4CreateCounterHeap(NVMTLDevice *device,
+                                                      MTL4CounterHeapDescriptor *descriptor,
+                                                      NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+NSUInteger NVMTL4SizeOfCounterHeapEntry(MTL4CounterHeapType type);
+API_AVAILABLE(macos(26.0))
+id<MTL4Archive> _Nullable NVMTL4CreateArchive(NVMTLDevice *device, NSURL *url, NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4PipelineDataSetSerializer> _Nullable NVMTL4CreatePipelineDataSetSerializer(
+    NVMTLDevice *device, MTL4PipelineDataSetSerializerDescriptor *descriptor);
+API_AVAILABLE(macos(26.0))
+id<MTLFunctionHandle> _Nullable NVMTL4FunctionHandleForBinaryFunction(NVMTLDevice *device,
+                                                                      id<MTL4BinaryFunction> function);
+#endif
 
 #endif

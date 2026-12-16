@@ -15,6 +15,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <map>
+#include <memory>
+#include <objc/runtime.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -70,6 +73,15 @@ static CFTypeRef copyIORegProperty(io_service_t port, CFStringRef key) {
         CFRelease(mirror);
     return val ? val : IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
 }
+
+struct NVMTLGpuVaNode {
+    uint64_t endVa = 0u;
+    uint64_t length = 0u;
+    void *rawPtr = nullptr;
+    __weak id weakRes = nil;
+    uint8_t priority = 0u;
+    std::unique_ptr<NVMTLGpuVaNode> next;
+};
 
 static uint64_t readIORegU64(io_service_t port, CFStringRef key, uint64_t fallback) {
     if (port == IO_OBJECT_NULL) {
@@ -231,6 +243,209 @@ static void attachRuntimeMetalProtocols(void) {
     attachProtocolByName("NVMTLBinaryArchive", "MTLBinaryArchiveSPI");
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrary");
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrarySPI");
+    attachProtocolByName("NVMTLTensor", "MTLTensor");
+    attachProtocolByName("NVMTLTensor", "MTLTensorSPI");
+    attachProtocolByName("NVMTL4CommandQueue", "MTL4CommandQueue");
+    attachProtocolByName("NVMTL4CommandQueue", "MTL4CommandQueueSPI");
+    attachProtocolByName("NVMTL4CommandBuffer", "MTL4CommandBuffer");
+    attachProtocolByName("NVMTL4CommandBuffer", "MTL4CommandBufferSPI");
+    attachProtocolByName("NVMTL4ComputeCommandEncoder", "MTL4ComputeCommandEncoder");
+    attachProtocolByName("NVMTL4ComputeCommandEncoder", "MTL4ComputeCommandEncoderSPI");
+    attachProtocolByName("NVMTL4RenderCommandEncoder", "MTL4RenderCommandEncoder");
+    attachProtocolByName("NVMTL4RenderCommandEncoder", "MTL4RenderCommandEncoderSPI");
+    attachProtocolByName("NVMTL4ArgumentTable", "MTL4ArgumentTable");
+    attachProtocolByName("NVMTL4ArgumentTable", "MTL4ArgumentTableSPI");
+    attachProtocolByName("NVMTL4CommandAllocator", "MTL4CommandAllocator");
+    attachProtocolByName("NVMTL4CommandAllocator", "MTL4CommandAllocatorSPI");
+    attachProtocolByName("NVMTL4Compiler", "MTL4Compiler");
+    attachProtocolByName("NVMTL4Compiler", "MTL4CompilerSPI");
+}
+
+// Apple's macOS 26 MetalTools -[MTLDebugDevice newResidencySetWithDescriptor:error:] hardcodes
+// `[self supportsFamily:MTLGPUFamilyApple6]` (1006) instead of checking MTLGPUFamilyMetal4 or
+// residency-set support. Without spoofing Apple GPU families, patch only the NVMTLDevice path
+// while preserving full descriptor validation and MTLDebugResidencySet wrapping.
+//
+// Similarly, when MTL_SHADER_VALIDATION=1 runs on non-Apple GPUs, MetalTools wraps NVMTLDevice
+// in MTLLegacySVDevice (Apple's closed-source Intel/AMD compiler-plugin shader validator):
+//  1. MTLLegacySVBuffer::gpuAddress / handleForOffset: returns synthetic (bufferIndex << 40)
+//     handles instead of real hardware GPUVAs, breaking Metal 4 raw GPUVA bindings.
+//  2. MTLLegacySVComputeCommandEncoder / MTLLegacySVRenderCommandEncoder rewrites buffer slots
+//     0..3 into Stage Argument Buffer slot[21] + report slot[2] + dispatch metadata slot[3] even
+//     when NVMTLCompiler compiles uninstrumented AIR via libnvair2nak (debugInstrumentationData == nil).
+// For NVMTL objects only, route MTLLegacySVBuffer::gpuAddress/handleForOffset: to underlyingGPUAddress
+// and route MTLLegacySVCommandBuffer compute/render encoders to superclass MTLToolsCommandBuffer so
+// API validation and Shader Validation sessions execute safely without GPU MMU hangs.
+static IMP gOrigDebugNewResidencySetImp = nullptr;
+static std::atomic<bool> gDebugResidencyCompatInstalled {false};
+static IMP gOrigLegacySVBufGpuAddrImp = nullptr;
+static IMP gOrigLegacySVBufHandleForOffImp = nullptr;
+static IMP gOrigLegacySVCbCompDtImp = nullptr;
+static IMP gOrigLegacySVCbCompDescImp = nullptr;
+static IMP gOrigLegacySVCbRenderDescImp = nullptr;
+static std::atomic<bool> gLegacySVCompatInstalled {false};
+
+static id nvDebugDeviceNewResidencySet(id self, SEL _cmd, id descriptor, NSError *__autoreleasing *error)
+    NS_RETURNS_RETAINED {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLDevice class]] &&
+        [static_cast<NVMTLDevice *>(base) supportsResidencySets]) {
+        if (!descriptor) {
+            if (error) {
+                *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                             code:MTLCommandBufferErrorInternal
+                                         userInfo:@{NSLocalizedDescriptionKey : @"Residency set descriptor must not be nil"}];
+            }
+            return nil;
+        }
+        SEL baseSel = sel_registerName("baseObject");
+        id innerDev = [self respondsToSelector:baseSel]
+                          ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(self, baseSel)
+                          : base;
+        id rs = nil;
+        if (@available(macOS 15.0, *)) {
+            if (innerDev) {
+                rs = [innerDev newResidencySetWithDescriptor:descriptor error:error];
+            }
+        }
+        if (!rs) {
+            return nil;
+        }
+        Class dbgRsCls = objc_lookUpClass("MTLDebugResidencySet");
+        SEL initSel = sel_registerName("initWithResidencySet:device:");
+        if (dbgRsCls && [dbgRsCls instancesRespondToSelector:initSel]) {
+            id rawAlloc = [dbgRsCls alloc];
+            id wrapped = (__bridge_transfer id)reinterpret_cast<void *(*)(void *, SEL, id, id)>(objc_msgSend)(
+                (__bridge_retained void *)rawAlloc, initSel, rs, self);
+            if (wrapped) {
+                return wrapped;
+            }
+        }
+        return rs;
+    }
+    if (gOrigDebugNewResidencySetImp) {
+        return (__bridge_transfer id)reinterpret_cast<void *(*)(id, SEL, id, NSError *__autoreleasing *)>(
+            gOrigDebugNewResidencySetImp)(self, _cmd, descriptor, error);
+    }
+    return nil;
+}
+
+static uint64_t nvLegacySVBufGpuAddress(id self, SEL _cmd) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLBuffer class]]) {
+        SEL uSel = sel_registerName("underlyingGPUAddress");
+        if ([self respondsToSelector:uSel]) {
+            return reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(self, uSel);
+        }
+        return [static_cast<NVMTLBuffer *>(base) gpuAddress];
+    }
+    return gOrigLegacySVBufGpuAddrImp
+               ? reinterpret_cast<uint64_t (*)(id, SEL)>(gOrigLegacySVBufGpuAddrImp)(self, _cmd)
+               : 0u;
+}
+
+static uint64_t nvLegacySVBufHandleForOffset(id self, SEL _cmd, NSUInteger offset) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLBuffer class]]) {
+        SEL uSel = sel_registerName("underlyingGPUAddress");
+        uint64_t va = [self respondsToSelector:uSel]
+                          ? reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(self, uSel)
+                          : [static_cast<NVMTLBuffer *>(base) gpuAddress];
+        return va ? (va + static_cast<uint64_t>(offset)) : 0u;
+    }
+    return gOrigLegacySVBufHandleForOffImp
+               ? reinterpret_cast<uint64_t (*)(id, SEL, NSUInteger)>(gOrigLegacySVBufHandleForOffImp)(self, _cmd, offset)
+               : 0u;
+}
+
+static id nvLegacySVCbComputeWithDispatchType(id self, SEL _cmd, MTLDispatchType dispatchType) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLCommandBuffer class]]) {
+        Class toolsCbCls = objc_lookUpClass("MTLToolsCommandBuffer");
+        IMP superImp = toolsCbCls ? class_getMethodImplementation(toolsCbCls, _cmd) : nullptr;
+        if (superImp) {
+            return reinterpret_cast<id (*)(id, SEL, MTLDispatchType)>(superImp)(self, _cmd, dispatchType);
+        }
+    }
+    return gOrigLegacySVCbCompDtImp
+               ? reinterpret_cast<id (*)(id, SEL, MTLDispatchType)>(gOrigLegacySVCbCompDtImp)(self, _cmd, dispatchType)
+               : nil;
+}
+
+static id nvLegacySVCbComputeWithDescriptor(id self, SEL _cmd, id descriptor) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLCommandBuffer class]]) {
+        Class toolsCbCls = objc_lookUpClass("MTLToolsCommandBuffer");
+        IMP superImp = toolsCbCls ? class_getMethodImplementation(toolsCbCls, _cmd) : nullptr;
+        if (superImp) {
+            return reinterpret_cast<id (*)(id, SEL, id)>(superImp)(self, _cmd, descriptor);
+        }
+    }
+    return gOrigLegacySVCbCompDescImp
+               ? reinterpret_cast<id (*)(id, SEL, id)>(gOrigLegacySVCbCompDescImp)(self, _cmd, descriptor)
+               : nil;
+}
+
+static id nvLegacySVCbRenderWithDescriptor(id self, SEL _cmd, id descriptor) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLCommandBuffer class]]) {
+        Class toolsCbCls = objc_lookUpClass("MTLToolsCommandBuffer");
+        IMP superImp = toolsCbCls ? class_getMethodImplementation(toolsCbCls, _cmd) : nullptr;
+        if (superImp) {
+            return reinterpret_cast<id (*)(id, SEL, id)>(superImp)(self, _cmd, descriptor);
+        }
+    }
+    return gOrigLegacySVCbRenderDescImp
+               ? reinterpret_cast<id (*)(id, SEL, id)>(gOrigLegacySVCbRenderDescImp)(self, _cmd, descriptor)
+               : nil;
+}
+
+static void installDebugResidencySetCompatIfLoaded(void) {
+    if (!gDebugResidencyCompatInstalled.load(std::memory_order_acquire)) {
+        Class dbgDevCls = objc_lookUpClass("MTLDebugDevice");
+        if (dbgDevCls) {
+            static std::mutex sPatchLock;
+            std::lock_guard<std::mutex> lock(sPatchLock);
+            if (!gDebugResidencyCompatInstalled.load(std::memory_order_relaxed)) {
+                SEL sel = sel_registerName("newResidencySetWithDescriptor:error:");
+                Method m = class_getInstanceMethod(dbgDevCls, sel);
+                if (m) {
+                    IMP orig = method_getImplementation(m);
+                    if (orig && orig != reinterpret_cast<IMP>(nvDebugDeviceNewResidencySet)) {
+                        gOrigDebugNewResidencySetImp = orig;
+                        method_setImplementation(m, reinterpret_cast<IMP>(nvDebugDeviceNewResidencySet));
+                    }
+                    gDebugResidencyCompatInstalled.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    if (!gLegacySVCompatInstalled.load(std::memory_order_acquire)) {
+        Class svBufCls = objc_lookUpClass("MTLLegacySVBuffer");
+        Class svCbCls = objc_lookUpClass("MTLLegacySVCommandBuffer");
+        if (svBufCls && svCbCls) {
+            static std::mutex sSvPatchLock;
+            std::lock_guard<std::mutex> lock(sSvPatchLock);
+            if (!gLegacySVCompatInstalled.load(std::memory_order_relaxed)) {
+                auto patch = [](Class cls, const char *selName, IMP repl, IMP *outOrig) {
+                    Method m = class_getInstanceMethod(cls, sel_registerName(selName));
+                    if (m) {
+                        IMP orig = method_getImplementation(m);
+                        if (orig && orig != repl) {
+                            *outOrig = orig;
+                            method_setImplementation(m, repl);
+                        }
+                    }
+                };
+                patch(svBufCls, "gpuAddress", reinterpret_cast<IMP>(nvLegacySVBufGpuAddress), &gOrigLegacySVBufGpuAddrImp);
+                patch(svBufCls, "handleForOffset:", reinterpret_cast<IMP>(nvLegacySVBufHandleForOffset), &gOrigLegacySVBufHandleForOffImp);
+                patch(svCbCls, "computeCommandEncoderWithDispatchType:", reinterpret_cast<IMP>(nvLegacySVCbComputeWithDispatchType), &gOrigLegacySVCbCompDtImp);
+                patch(svCbCls, "computeCommandEncoderWithDescriptor:", reinterpret_cast<IMP>(nvLegacySVCbComputeWithDescriptor), &gOrigLegacySVCbCompDescImp);
+                patch(svCbCls, "renderCommandEncoderWithDescriptor:", reinterpret_cast<IMP>(nvLegacySVCbRenderWithDescriptor), &gOrigLegacySVCbRenderDescImp);
+                gLegacySVCompatInstalled.store(true, std::memory_order_release);
+            }
+        }
+    }
 }
 
 struct NVMTLComputeUpload {
@@ -254,6 +469,7 @@ struct NVMTLComputeUpload {
     std::string _cacheDir;
     NSString *_deviceName;
     NSString *_familyName;
+    NSString *_architectureName;
     id _architecture;
     id _targetDeviceArchitecture;
     BOOL _metalAssertionsEnabled;
@@ -327,10 +543,38 @@ struct NVMTLComputeUpload {
     std::atomic<bool> _dirtyRingReady;
     std::mutex _dirtyRingLock;
     std::atomic<uint32_t> _inFlightCommandBuffers;
+    std::mutex _activeResidencyLock;
+    NSHashTable<NVMTLResidencySet *> *_activeResidencySets;
+    std::atomic<uint32_t> _activeResidencySetCount;
+    std::mutex _gpuVaMapLock;
+    std::map<uint64_t, std::unique_ptr<NVMTLGpuVaNode>> _gpuVaBufMap;
+    std::map<uint64_t, std::unique_ptr<NVMTLGpuVaNode>> _gpuVaHeapMap;
+}
+
+static void enableAngleMetalOnNvidia(void) {
+    const char *opt = getenv("NVMTL_ANGLE_METAL");
+    if (opt && (strcmp(opt, "0") == 0 || strcmp(opt, "false") == 0 || strcmp(opt, "FALSE") == 0 ||
+                strcmp(opt, "no") == 0 || strcmp(opt, "NO") == 0)) {
+        return;
+    }
+    const char *cur = getenv("ANGLE_FEATURE_OVERRIDES_DISABLED");
+    if (cur && strstr(cur, "disableMetalOnNvidia") != nullptr) {
+        return;
+    }
+    if (cur && cur[0] != '\0') {
+        std::string next(cur);
+        next.push_back(':');
+        next.append("disableMetalOnNvidia");
+        setenv("ANGLE_FEATURE_OVERRIDES_DISABLED", next.c_str(), 1);
+    } else {
+        setenv("ANGLE_FEATURE_OVERRIDES_DISABLED", "disableMetalOnNvidia", 1);
+    }
 }
 
 + (void)load {
     attachRuntimeMetalProtocols();
+    installDebugResidencySetCompatIfLoaded();
+    enableAngleMetalOnNvidia();
 }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
@@ -419,12 +663,21 @@ struct NVMTLComputeUpload {
 
     Class archCls = objc_lookUpClass("MTLArchitecture");
     if (archCls) {
-        id archObj = [[archCls alloc] init];
+        id archObj = nil;
+        SEL initRevSel = sel_registerName("initWithCPUType:cpuSubtype:revision:");
+        if ([archCls instancesRespondToSelector:initRevSel]) {
+            archObj = reinterpret_cast<id (*)(id, SEL, int, int, NSString *)>(objc_msgSend)(
+                [archCls alloc], initRevSel, 0x100004E, static_cast<int>(_hwInfo.sm), @"");
+        } else {
+            archObj = [[archCls alloc] init];
+        }
         if (archObj) {
+            _architectureName = [[NSString alloc] initWithFormat:@"nvidia_sm%u", _hwInfo.sm];
             Ivar nameIv = class_getInstanceVariable(archCls, "_name");
             if (nameIv) {
-                NSString *archName = [NSString stringWithFormat:@"nvidia_sm%u", _hwInfo.sm];
-                object_setIvar(archObj, nameIv, archName);
+                // MTLArchitecture is MRC so object_setIvar does not retain; pass a +1 retained copy
+                // matching -[MTLArchitecture dealloc]'s release and keep _architectureName alive.
+                object_setIvar(archObj, nameIv, (__bridge id)CFRetain((__bridge CFTypeRef)_architectureName));
             }
             _architecture = archObj;
         }
@@ -513,6 +766,9 @@ struct NVMTLComputeUpload {
     _builtinBufferCopyResult = nullptr;
     _builtinBufferFillResult = nullptr;
     _dirtyRingReady.store(false, std::memory_order_relaxed);
+    _activeResidencySets = [NSHashTable weakObjectsHashTable];
+    _activeResidencySetCount.store(0u, std::memory_order_relaxed);
+    installDebugResidencySetCompatIfLoaded();
 
     NVMTLBuffer *statusBuf = [[NVMTLBuffer alloc] initStatusPageWithDevice:self];
     if (statusBuf && statusBuf.statusPagePtr != nullptr) {
@@ -1747,6 +2003,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return _targetDeviceArchitecture;
 }
 - (unsigned long long)featureProfile {
+    installDebugResidencySetCompatIfLoaded();
     return 10002ull;
 }
 - (BOOL)metalAssertionsEnabled {
@@ -1845,7 +2102,17 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return NO;
 }
 - (BOOL)supportsDynamicAttributeStride {
-    return NO;
+    return YES;
+}
+- (BOOL)supportsCustomBorderColor {
+    return YES;
+}
+- (BOOL)supportsSamplerAddressModeClampToHalfBorder {
+    return YES;
+}
+- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType {
+    const NSUInteger pt = static_cast<NSUInteger>(primitiveType);
+    return (pt <= 4u || pt == 6u) ? YES : NO;
 }
 - (BOOL)supportsMSAAStencilResolve {
     return NO;
@@ -1909,6 +2176,63 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (BOOL)supportsInt64 {
     return YES;
+}
+- (BOOL)supportsResidencySets {
+    return YES;
+}
+- (BOOL)supportsMTL4CommandQueue {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4Compiler {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4ComputeCommandEncoder {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4RenderCommandEncoder {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4CommandAllocator {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4Counters {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4PSOSpecialization {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4LateBoundRenderTargets {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsTensors {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
 }
 - (BOOL)isLowPower {
     return NO;
@@ -1995,20 +2319,21 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
-    return 256u;
+    // NVIDIA Maxwell+/Ada pitch-linear TIC requires 32B pitch & address alignment (matches nil_image_init).
+    return 32u;
 }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
     return 16u;
 }
 - (NSUInteger)linearTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)deviceLinearTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
     return 32u;
@@ -2149,6 +2474,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+    installDebugResidencySetCompatIfLoaded();
     switch (static_cast<NSInteger>(gpuFamily)) {
     case MTLGPUFamilyCommon1:
     case MTLGPUFamilyCommon2:
@@ -2157,6 +2483,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
         return YES;
+    case 5002: // MTLGPUFamilyMetal4
+        if (@available(macOS 26.0, *)) {
+            return YES;
+        }
+        return NO;
     default:
         return NO;
     }
@@ -2253,7 +2584,8 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithDevice:self descriptor:descriptor]);
+    NVMTLTexture *tex = [[NVMTLTexture alloc] initWithDevice:self descriptor:descriptor];
+    return static_cast<id<MTLTexture>>(tex);
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -2439,6 +2771,176 @@ static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
         return nil;
     }
     return static_cast<id<MTLResidencySet>>([[NVMTLResidencySet alloc] initWithDevice:self descriptor:desc]);
+}
+
+- (void)registerActiveResidencySet:(NVMTLResidencySet *)residencySet {
+    if (!residencySet) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_activeResidencyLock);
+    if (!_activeResidencySets) {
+        _activeResidencySets = [NSHashTable weakObjectsHashTable];
+    }
+    [_activeResidencySets addObject:residencySet];
+    _activeResidencySetCount.store(static_cast<uint32_t>(_activeResidencySets.count), std::memory_order_release);
+}
+
+- (void)unregisterActiveResidencySet:(NVMTLResidencySet *)residencySet {
+    if (!residencySet) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_activeResidencyLock);
+    if (_activeResidencySets) {
+        [_activeResidencySets removeObject:residencySet];
+        _activeResidencySetCount.store(static_cast<uint32_t>(_activeResidencySets.count), std::memory_order_release);
+    }
+}
+
+- (BOOL)hasActiveResidencySets {
+    return _activeResidencySetCount.load(std::memory_order_acquire) != 0u;
+}
+
+- (NSArray<NVMTLResidencySet *> *)activeResidencySetsSnapshot NS_RETURNS_RETAINED {
+    if (_activeResidencySetCount.load(std::memory_order_acquire) == 0u) {
+        return @[];
+    }
+    std::lock_guard<std::mutex> lock(_activeResidencyLock);
+    if (!_activeResidencySets || _activeResidencySets.count == 0u) {
+        _activeResidencySetCount.store(0u, std::memory_order_release);
+        return @[];
+    }
+    NSArray<NVMTLResidencySet *> *snap = _activeResidencySets.allObjects;
+    _activeResidencySetCount.store(static_cast<uint32_t>(snap.count), std::memory_order_release);
+    return snap ? snap : @[];
+}
+
+- (void)registerGpuVa:(uint64_t)gpuVa
+               length:(uint64_t)length
+             resource:(id)resource
+             priority:(uint8_t)priority
+               isHeap:(BOOL)isHeap {
+    if (gpuVa == 0u || length == 0u || !resource) {
+        return;
+    }
+    const uint64_t endVa = (UINT64_MAX - gpuVa >= length) ? (gpuVa + length) : UINT64_MAX;
+    void *rawPtr = (__bridge void *)resource;
+    std::lock_guard<std::mutex> lock(_gpuVaMapLock);
+    auto &table = isHeap ? _gpuVaHeapMap : _gpuVaBufMap;
+    auto &head = table[gpuVa];
+    // Prune dead weak entries or replace an existing entry for the same object at this base VA.
+    std::unique_ptr<NVMTLGpuVaNode> *pp = &head;
+    while (*pp) {
+        NVMTLGpuVaNode *cur = pp->get();
+        if (cur->rawPtr == rawPtr) {
+            cur->endVa = endVa;
+            cur->length = length;
+            cur->priority = priority;
+            cur->weakRes = resource;
+            return;
+        }
+        id alive = cur->weakRes;
+        if (!alive) {
+            *pp = std::move(cur->next);
+            continue;
+        }
+        pp = &cur->next;
+    }
+    auto node = std::make_unique<NVMTLGpuVaNode>();
+    node->endVa = endVa;
+    node->length = length;
+    node->rawPtr = rawPtr;
+    node->weakRes = resource;
+    node->priority = priority;
+    node->next = std::move(head);
+    head = std::move(node);
+}
+
+- (void)unregisterGpuVa:(uint64_t)gpuVa resource:(id)resource isHeap:(BOOL)isHeap {
+    if (gpuVa == 0u || !resource) {
+        return;
+    }
+    void *rawPtr = (__bridge void *)resource;
+    std::lock_guard<std::mutex> lock(_gpuVaMapLock);
+    auto &table = isHeap ? _gpuVaHeapMap : _gpuVaBufMap;
+    auto it = table.find(gpuVa);
+    if (it == table.end()) {
+        return;
+    }
+    std::unique_ptr<NVMTLGpuVaNode> *pp = &it->second;
+    while (*pp) {
+        NVMTLGpuVaNode *cur = pp->get();
+        if (cur->rawPtr == rawPtr) {
+            *pp = std::move(cur->next);
+            break;
+        }
+        pp = &cur->next;
+    }
+    if (!it->second) {
+        table.erase(it);
+    }
+}
+
+static id _Nullable lookupInGpuVaMap(std::map<uint64_t, std::unique_ptr<NVMTLGpuVaNode>> &table,
+                                     uint64_t gpuVa,
+                                     int maxBackSteps,
+                                     uint64_t *outOffset,
+                                     uint64_t *outRemaining) {
+    if (table.empty()) {
+        return nil;
+    }
+    auto it = table.upper_bound(gpuVa);
+    int steps = 0;
+    while (it != table.begin() && steps < maxBackSteps) {
+        --it;
+        ++steps;
+        const uint64_t baseVa = it->first;
+        id best = nil;
+        uint8_t bestPrio = 0u;
+        uint64_t bestEnd = 0u;
+        for (NVMTLGpuVaNode *cur = it->second.get(); cur != nullptr; cur = cur->next.get()) {
+            if (gpuVa >= baseVa && gpuVa < cur->endVa) {
+                id strong = cur->weakRes;
+                if (strong && (!best || cur->priority > bestPrio ||
+                               (cur->priority == bestPrio && cur->endVa < bestEnd))) {
+                    best = strong;
+                    bestPrio = cur->priority;
+                    bestEnd = cur->endVa;
+                }
+            }
+        }
+        if (best) {
+            if (outOffset) {
+                *outOffset = gpuVa - baseVa;
+            }
+            if (outRemaining) {
+                *outRemaining = bestEnd - gpuVa;
+            }
+            return best;
+        }
+    }
+    return nil;
+}
+
+- (nullable id)resolveResourceForGpuVa:(uint64_t)gpuVa
+                             outOffset:(nullable uint64_t *)outOffset
+                    outRemainingLength:(nullable uint64_t *)outRemaining {
+    if (outOffset) {
+        *outOffset = 0u;
+    }
+    if (outRemaining) {
+        *outRemaining = 0u;
+    }
+    if (gpuVa == 0u) {
+        return nil;
+    }
+    std::lock_guard<std::mutex> lock(_gpuVaMapLock);
+    // Check live buffers first (up to 8 overlapping sub-buffers/entries backwards).
+    id found = lookupInGpuVaMap(_gpuVaBufMap, gpuVa, 8, outOffset, outRemaining);
+    if (found) {
+        return found;
+    }
+    // Fallback to live heaps (handles raw GPUVAs inside placement/aliased heaps).
+    return lookupInGpuVaMap(_gpuVaHeapMap, gpuVa, 64, outOffset, outRemaining);
 }
 
 - (nullable id<MTLFence>)newFence {
@@ -3095,5 +3597,76 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
     (void)pipelineCache;
     [self newComputePipelineStateWithDescriptor:descriptor options:options completionHandler:completionHandler];
 }
+
+#if defined(__MAC_26_0)
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTLTensorSizeAndAlign(self, descriptor);
+}
+
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                            error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTLCreateTensorFromDevice(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueue API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
+                                                             error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocator API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor
+                                                                 error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandBuffer>)newCommandBuffer API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandBuffer(self);
+}
+
+- (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor
+                                                           error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArgumentTable(self, descriptor, error);
+}
+
+- (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
+                                                 error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCompiler(self, descriptor, error);
+}
+
+- (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
+                                                       error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCounterHeap(self, descriptor, error);
+}
+
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type API_AVAILABLE(macos(26.0)) {
+    return NVMTL4SizeOfCounterHeapEntry(type);
+}
+
+- (nullable id<MTL4Archive>)newArchiveWithURL:(NSURL *)url
+                                        error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArchive(self, url, error);
+}
+
+- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:
+    (MTL4PipelineDataSetSerializerDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreatePipelineDataSetSerializer(self, descriptor);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4FunctionHandleForBinaryFunction(self, function);
+}
+#endif
 
 @end

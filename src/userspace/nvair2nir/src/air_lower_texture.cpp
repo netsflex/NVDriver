@@ -117,10 +117,38 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         nir_def *coord = coerce_bits(&b, get_val(inst.operands[2]), 32, false);
         uint32_t val_vid = inst.operands[3];
         nir_def *val = get_val(val_vid);
-        if (is_array && inst.operands.size() >= 5) {
-            nir_def *slice = coerce_bits(&b, get_val(inst.operands[3]), 32, false);
+        size_t lod_op = 4u;
+        if (dim == GLSL_SAMPLER_DIM_CUBE && is_array && inst.operands.size() >= 6) {
+            nir_def *face = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[3]), 32, false), 1);
+            nir_def *arr = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[4]), 32, false), 1);
+            nir_def *layer = nir_iadd(&b, nir_imul_imm(&b, arr, 6), face);
+            val_vid = inst.operands[5];
+            val = get_val(val_vid);
+            lod_op = 6u;
+            nir_def *c[4] {
+                nir_channel(&b, coord, 0),
+                coord->num_components > 1 ? nir_channel(&b, coord, 1) : nir_imm_int(&b, 0),
+                layer,
+                nir_imm_int(&b, 0),
+            };
+            coord = nir_vec(&b, c, 4);
+        } else if (dim == GLSL_SAMPLER_DIM_CUBE && !is_array && inst.operands.size() >= 5) {
+            nir_def *face = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[3]), 32, false), 1);
             val_vid = inst.operands[4];
             val = get_val(val_vid);
+            lod_op = 5u;
+            nir_def *c[4] {
+                nir_channel(&b, coord, 0),
+                coord->num_components > 1 ? nir_channel(&b, coord, 1) : nir_imm_int(&b, 0),
+                face,
+                nir_imm_int(&b, 0),
+            };
+            coord = nir_vec(&b, c, 4);
+        } else if (is_array && inst.operands.size() >= 5) {
+            nir_def *slice = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[3]), 32, false), 1);
+            val_vid = inst.operands[4];
+            val = get_val(val_vid);
+            lod_op = 5u;
             nir_def *c[4] {
                 nir_channel(&b, coord, 0),
                 coord->num_components > 1 ? nir_channel(&b, coord, 1) : slice,
@@ -144,9 +172,8 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
             val = val_fp ? nir_f2f32(&b, val) : coerce_bits(&b, val, 32, val_signed);
         }
         nir_def *lod = nir_imm_int(&b, 0);
-        const size_t lod_op = is_array ? 5u : 4u;
         if (dim != GLSL_SAMPLER_DIM_BUF && lod_op + 1u < inst.operands.size()) {
-            lod = coerce_bits(&b, get_val(inst.operands[lod_op]), 32, false);
+            lod = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[lod_op]), 32, false), 1);
         }
         nir_def *val4 = resize_vec(&b, val, 4);
         if (opts && opts->opencl_mode) {
@@ -314,7 +341,6 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         base_coord_comps = 1;
     else if (dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE)
         base_coord_comps = 3;
-    const unsigned total_coord_comps = base_coord_comps + (is_array ? 1u : 0u);
 
     auto is_ptr_operand = [&](uint32_t vid) -> bool {
         const AirValue *ov = get_value(mod, &fn, vid);
@@ -727,7 +753,11 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
                 }
             }
         }
-    } else if (is_read) {
+    }
+    const bool read_cube_as_2d_array = (is_read && dim == GLSL_SAMPLER_DIM_CUBE);
+    const enum glsl_sampler_dim effective_dim = read_cube_as_2d_array ? GLSL_SAMPLER_DIM_2D : dim;
+    const bool effective_is_array = read_cube_as_2d_array ? true : is_array;
+    if (is_read) {
         size_t next_arg = 2;
         // AIR 2.x passes ptr(as2) @air.get_read_sampler() before coord.
         if (next_arg < inst.operands.size() && is_ptr_operand(inst.operands[next_arg])) {
@@ -735,7 +765,17 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         }
         if (next_arg < inst.operands.size()) {
             coord = coerce_bits(&b, get_val(inst.operands[next_arg++]), 32, false);
-            if (is_array && next_arg < inst.operands.size()) {
+            if (read_cube_as_2d_array) {
+                nir_def *face = (next_arg < inst.operands.size())
+                                    ? resize_vec(&b, coerce_bits(&b, get_val(inst.operands[next_arg++]), 32, false), 1)
+                                    : nir_imm_int(&b, 0);
+                if (is_array && next_arg < inst.operands.size()) {
+                    nir_def *arr = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[next_arg++]), 32, false), 1);
+                    slice = nir_iadd(&b, nir_imul_imm(&b, arr, 6), face);
+                } else {
+                    slice = face;
+                }
+            } else if (is_array && next_arg < inst.operands.size()) {
                 slice = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[next_arg++]), 32, false), 1);
             }
             if (is_ms && next_arg < inst.operands.size()) {
@@ -744,8 +784,9 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
                 if (next_arg + 1 < inst.operands.size() && is_int_offset_operand(inst.operands[next_arg])) {
                     if (!is_known_zero_int(inst.operands[next_arg])) {
                         nir_def *off_v = resize_vec(
-                            &b, coerce_bits(&b, get_val(inst.operands[next_arg]), 32, true), base_coord_comps);
-                        coord = nir_iadd(&b, resize_vec(&b, coord, base_coord_comps), off_v);
+                            &b, coerce_bits(&b, get_val(inst.operands[next_arg]), 32, true),
+                            read_cube_as_2d_array ? 2u : base_coord_comps);
+                        coord = nir_iadd(&b, resize_vec(&b, coord, read_cube_as_2d_array ? 2u : base_coord_comps), off_v);
                     }
                     ++next_arg;
                 }
@@ -757,17 +798,19 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         }
     }
 
+    const unsigned eff_base_coord_comps = read_cube_as_2d_array ? 2u : base_coord_comps;
+    const unsigned eff_total_coord_comps = eff_base_coord_comps + (effective_is_array ? 1u : 0u);
     if (!coord) {
-        coord = nir_imm_zero(&b, base_coord_comps, 32);
+        coord = nir_imm_zero(&b, eff_base_coord_comps, 32);
     }
-    coord = resize_vec(&b, coord, base_coord_comps);
-    if (is_array) {
+    coord = resize_vec(&b, coord, eff_base_coord_comps);
+    if (effective_is_array) {
         nir_def *ch[4] {};
-        for (unsigned c = 0; c < base_coord_comps && c < 3; ++c) {
+        for (unsigned c = 0; c < eff_base_coord_comps && c < 3; ++c) {
             ch[c] = nir_channel(&b, coord, c);
         }
-        ch[base_coord_comps] = slice ? slice : nir_imm_int(&b, 0);
-        coord = nir_vec(&b, ch, total_coord_comps);
+        ch[eff_base_coord_comps] = slice ? slice : nir_imm_int(&b, 0);
+        coord = nir_vec(&b, ch, eff_total_coord_comps);
     }
 
     // NAK TXD handles <= 2D non-shadow gradients without min_lod; lower unsupported
@@ -878,8 +921,8 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
     } else {
         nir_tex_instr *tex = nir_tex_instr_create(nir, static_cast<unsigned>(srcs.size()));
         tex->op = tex_op;
-        tex->sampler_dim = dim;
-        tex->is_array = is_array;
+        tex->sampler_dim = effective_dim;
+        tex->is_array = effective_is_array;
         tex->is_shadow = is_shadow && (comparator != nullptr);
         tex->component = (tex_op == nir_texop_tg4 && !tex->is_shadow) ? gather_comp : 0u;
         if (tex_op == nir_texop_tg4 && has_tg4_offsets && tg4_offsets_all_const) {

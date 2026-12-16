@@ -38,7 +38,7 @@ static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
 static constexpr uint32_t kMatrixCacheVersion = 43u;
 static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 66u;
+static constexpr uint32_t kDiskCacheVersion = 0x80000043u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -417,6 +417,7 @@ void compute_compile_cache_key(uint8_t sm,
             sha256_update(ctx, opts->entry_name, std::strlen(opts->entry_name) + 1);
         }
         sha256_update(ctx, opts->workgroup_size_override, sizeof(opts->workgroup_size_override));
+        sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
         sha256_update(ctx, &opts->max_total_threads_per_threadgroup, sizeof(opts->max_total_threads_per_threadgroup));
         const uint8_t flags = (opts->force_sample_shading ? 1u : 0u) |
                               (opts->has_object_shader ? 2u : 0u) |

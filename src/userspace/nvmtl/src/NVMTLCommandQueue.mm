@@ -157,11 +157,12 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
 }
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
-    [_residencySets addObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_residencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
@@ -172,19 +173,21 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_residencySets addObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_residencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
-    [_residencySets removeObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_residencySets removeObject:static_cast<NVMTLResidencySet *>(unwrapped)];
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
@@ -195,11 +198,27 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_residencySets removeObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_residencySets removeObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
+}
+
+- (void)addInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self addResidencySet:residencySet];
+}
+- (void)addInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                           count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self addResidencySets:residencySets count:count];
+}
+- (void)removeInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self removeResidencySet:residencySet];
+}
+- (void)removeInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                              count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self removeResidencySets:residencySets count:count];
 }
 
 - (BOOL)hasResidencySets {
@@ -372,7 +391,7 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count {
     std::lock_guard<std::mutex> lock(_queueLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        id<MTLCommandBuffer> cb = commandBuffers[i];
+        id cb = nvmtlUnwrapProxy(commandBuffers[i]);
         if (cb && [cb isKindOfClass:[NVMTLCommandBuffer class]]) {
             NVMTLCommandBuffer *nvCb = static_cast<NVMTLCommandBuffer *>(cb);
             if (![nvCb prepareForHardwareSubmissionLockedOnQueue:self]) {
@@ -422,6 +441,18 @@ struct NVMTLTrackedResSlot {
 };
 
 static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
+static constexpr uint32_t kNVMTLPendingRenderRtMax = 64u;
+
+struct NVMTLRenderRtRange {
+    uint64_t start;
+    uint64_t end;
+    uint64_t attVa;
+    uint32_t attFormat;
+    uint16_t attMip;
+    uint16_t attSlice;
+    uint8_t attSlot;
+    uint8_t attComp;
+};
 
 @implementation NVMTLCommandBuffer {
     NVMTLDevice *_nvDevice;
@@ -435,6 +466,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     BOOL _needSysmemWrite;
     BOOL _pbOverflowError;
     BOOL _computePipelineError;
+    NSString *_replayErrorMessage;
     NVMTLEncoderKind _lastEncoderKind;
     std::mutex _releaseLock;
     BOOL _resourcesReleased;
@@ -457,6 +489,11 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     uint32_t _reqSlmBytesPerLane;
     uint32_t _reqCrsBytesPerWarp;
     NVMTLComputeHazardState _computeHazardState;
+    NVMTLRenderRtRange _pendingRenderRtRanges[kNVMTLPendingRenderRtMax];
+    uint32_t _pendingRenderRtCount;
+    BOOL _pendingRenderHazardAll;
+    uint32_t _lastBoundColorCount;
+    BOOL _renderPassSkipCacheInval;
     uint64_t _blitByteVolume;
     NVMTLTrackedResSlot _trackedResCache[kNVMTLTrackedResCacheSize];
 }
@@ -466,6 +503,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 - (NVMTLCommandQueue *)nvQueue {
     return _nvQueue;
+}
+- (BOOL)needSysmemWrite {
+    return _needSysmemWrite;
 }
 - (NVMTLPushBuf *)pushBuffer {
     if (!_pb.base) {
@@ -478,6 +518,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 - (void)markComputePipelineError {
     _computePipelineError = YES;
+}
+- (void)markReplayError:(NSString *)message {
+    if (!_replayErrorMessage) {
+        _replayErrorMessage = message ? [message copy] : @"Metal 4 command replay error";
+    }
+}
+- (void)markHasBindlessOrUnknownWrite {
+    [self markPendingRenderHazardAll];
 }
 - (void)markPushBufferError {
     _pbOverflowError = YES;
@@ -507,6 +555,136 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (void)resetComputeHazardState {
     _computeHazardState.resetAll();
 }
+- (void)recordRenderWrittenVa:(uint64_t)va
+                         size:(uint64_t)size
+                        attVa:(uint64_t)attVa
+                       format:(uint32_t)format
+                          mip:(uint32_t)mip
+                        slice:(uint32_t)slice
+                         slot:(uint8_t)slot
+                   compressed:(BOOL)compressed {
+    if (va == 0u || _pendingRenderHazardAll) {
+        return;
+    }
+    const uint64_t span = size ? size : 1ull;
+    const uint64_t end = (UINT64_MAX - va >= span) ? (va + span) : UINT64_MAX;
+    const uint16_t mip16 = static_cast<uint16_t>(mip);
+    const uint16_t slice16 = static_cast<uint16_t>(slice);
+    const uint8_t comp8 = compressed ? 1u : 0u;
+    for (uint32_t i = 0u; i < _pendingRenderRtCount; ++i) {
+        const NVMTLRenderRtRange &r = _pendingRenderRtRanges[i];
+        if (r.start == va && r.end == end && r.attVa == attVa && r.attFormat == format && r.attMip == mip16 &&
+            r.attSlice == slice16 && r.attSlot == slot && r.attComp == comp8) {
+            return;
+        }
+    }
+    if (_pendingRenderRtCount < kNVMTLPendingRenderRtMax) {
+        _pendingRenderRtRanges[_pendingRenderRtCount++] = {va, end, attVa, format, mip16, slice16, slot, comp8};
+    } else {
+        _pendingRenderHazardAll = YES;
+    }
+}
+- (void)markPendingRenderHazardAll {
+    _pendingRenderHazardAll = YES;
+}
+- (void)resetPendingRenderHazards {
+    _pendingRenderRtCount = 0u;
+    _pendingRenderHazardAll = NO;
+}
+- (BOOL)flushPendingRenderHazardForAttachmentVa:(uint64_t)va
+                                           size:(uint64_t)size
+                                          attVa:(uint64_t)attVa
+                                         format:(uint32_t)format
+                                            mip:(uint32_t)mip
+                                          slice:(uint32_t)slice
+                                           slot:(uint8_t)slot
+                                     compressed:(BOOL)compressed
+                                        pushBuf:(nullable NVMTLPushBuf *)pb {
+    if (va == 0u || (!_pendingRenderHazardAll && _pendingRenderRtCount == 0u)) {
+        return NO;
+    }
+    bool needFlush = _pendingRenderHazardAll ? true : false;
+    if (!needFlush) {
+        const uint64_t span = size ? size : 1ull;
+        const uint64_t end = (UINT64_MAX - va >= span) ? (va + span) : UINT64_MAX;
+        const uint16_t mip16 = static_cast<uint16_t>(mip);
+        const uint16_t slice16 = static_cast<uint16_t>(slice);
+        const uint8_t comp8 = compressed ? 1u : 0u;
+        for (uint32_t i = 0u; i < _pendingRenderRtCount; ++i) {
+            const NVMTLRenderRtRange &r = _pendingRenderRtRanges[i];
+            if (va < r.end && end > r.start) {
+                const bool exactSameTarget = (r.start == va && r.end == end && r.attVa == attVa &&
+                                              r.attFormat == format && r.attMip == mip16 && r.attSlice == slice16 &&
+                                              r.attSlot == slot && r.attComp == comp8);
+                if (!exactSameTarget) {
+                    needFlush = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!needFlush) {
+        return NO;
+    }
+    NVMTLPushBuf *targetPb = pb ? pb : [self ensurePushSpaceDwords:16u];
+    nvmtl_emit_render_stage_barrier(
+        _nvDevice.hwInfo, targetPb, NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+    _pendingRenderRtCount = 0u;
+    _pendingRenderHazardAll = NO;
+    return YES;
+}
+- (BOOL)flushPendingRenderHazardForVa:(uint64_t)va size:(uint64_t)size pushBuf:(nullable NVMTLPushBuf *)pb {
+    if (va == 0u || (!_pendingRenderHazardAll && _pendingRenderRtCount == 0u)) {
+        return NO;
+    }
+    const bool fullHazard = _pendingRenderHazardAll ? true : false;
+    bool hit = fullHazard;
+    if (!hit) {
+        const uint64_t span = size ? size : 1ull;
+        const uint64_t end = (UINT64_MAX - va >= span) ? (va + span) : UINT64_MAX;
+        for (uint32_t i = 0u; i < _pendingRenderRtCount; ++i) {
+            if (va < _pendingRenderRtRanges[i].end && end > _pendingRenderRtRanges[i].start) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    if (!hit) {
+        return NO;
+    }
+    NVMTLPushBuf *targetPb = pb ? pb : [self ensurePushSpaceDwords:16u];
+    if (fullHazard) {
+        nvmtl_emit_render_stage_barrier(
+            _nvDevice.hwInfo, targetPb, NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+    } else {
+        nvmtl_emit_rop_to_tex_barrier(_nvDevice.hwInfo, targetPb);
+    }
+    _pendingRenderRtCount = 0u;
+    _pendingRenderHazardAll = NO;
+    return YES;
+}
+- (BOOL)flushAllPendingRenderHazardsOnPushBuf:(nullable NVMTLPushBuf *)pb {
+    if (!_pendingRenderHazardAll && _pendingRenderRtCount == 0u) {
+        return NO;
+    }
+    NVMTLPushBuf *targetPb = pb ? pb : [self ensurePushSpaceDwords:16u];
+    nvmtl_emit_render_stage_barrier(
+        _nvDevice.hwInfo, targetPb, NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+    _pendingRenderRtCount = 0u;
+    _pendingRenderHazardAll = NO;
+    return YES;
+}
+- (uint32_t)lastBoundColorCount {
+    return _lastBoundColorCount;
+}
+- (void)setLastBoundColorCount:(uint32_t)count {
+    _lastBoundColorCount = count > NVMTL_MAX_COLOR_TARGETS ? NVMTL_MAX_COLOR_TARGETS : count;
+}
+- (BOOL)consumeRenderPassSkipCacheInvalidate {
+    const BOOL skip = _renderPassSkipCacheInval;
+    _renderPassSkipCacheInval = NO;
+    return skip;
+}
 - (void)addBlitBytes:(uint64_t)bytes {
     if (UINT64_MAX - _blitByteVolume < bytes) {
         _blitByteVolume = UINT64_MAX;
@@ -516,13 +694,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     if (!_cbResidencySets) {
         _cbResidencySets = [[NSMutableArray alloc] initWithCapacity:4];
     }
-    [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
@@ -534,10 +713,19 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         _cbResidencySets = [[NSMutableArray alloc] initWithCapacity:count];
     }
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
+}
+
+- (void)useInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self useResidencySet:residencySet];
+}
+- (void)useInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                           count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self useResidencySets:residencySets count:count];
 }
 
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
@@ -670,6 +858,10 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     // command buffers parked in an undrained autoreleasepool do not pin VRAM or host RAM.
     [self releaseTransientAndRetainedResources];
     NSError *effError = error;
+    if (!effError && _replayErrorMessage) {
+        effError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                                   userInfo:@{NSLocalizedDescriptionKey : _replayErrorMessage}];
+    }
     if (!effError && _pbOverflowError && !_computePipelineError) {
         effError =
             [NSError errorWithDomain:MTLCommandBufferErrorDomain
@@ -830,10 +1022,15 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
                     _needSysmemWrite = YES;
             }
         }
+        NSArray<NVMTLTexture *> *extraBackings = [nvHeap depthPteBackingsSnapshot];
+        for (NVMTLTexture *bk in extraBackings) {
+            [self addResourceToActiveSegment:bk storage:storage access:access];
+        }
     }
 }
 
 - (void)trackResource:(nullable id)resource access:(uint32_t)access {
+    resource = nvmtlUnwrapProxy(resource);
     if (!resource) {
         return;
     }
@@ -885,8 +1082,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             [self trackResource:root.backingBuffer access:reqAcc];
         } else if (root.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(root.parentHeap) access:reqAcc];
+            if (root.depthPteBacking) {
+                [self addResourceToActiveSegment:root.depthPteBacking storage:storage access:reqAcc];
+            }
         } else {
             [self addResourceToActiveSegment:root storage:storage access:reqAcc];
+            if (root.subRectShadowTex) {
+                [self addResourceToActiveSegment:root.subRectShadowTex storage:storage access:reqAcc];
+            }
             if (!root.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
                     _needSysmemRead = YES;
@@ -1172,6 +1375,43 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _computeHazardState.resetAll();
 }
 
+- (void)trackPendingResidencySets {
+    if (_trackedResidencySets) {
+        return;
+    }
+    _trackedResidencySets = YES;
+    auto trackSet = ^(NVMTLResidencySet *rs) {
+        if (!rs) {
+            return;
+        }
+        for (id rawAlloc in [rs committedAllocationsSnapshot]) {
+            id alloc = nvmtlUnwrapProxy(rawAlloc);
+            if (!alloc) {
+                continue;
+            }
+            uint32_t acc = kNVMTLResAccessReadWrite;
+            [self trackResource:alloc access:acc];
+        }
+    };
+    if ([_nvDevice hasActiveResidencySets]) {
+        NSArray<NVMTLResidencySet *> *dSets = [_nvDevice activeResidencySetsSnapshot];
+        for (NVMTLResidencySet *rs in dSets) {
+            trackSet(rs);
+        }
+    }
+    if ([_nvQueue hasResidencySets]) {
+        NSArray<NVMTLResidencySet *> *qSets = [_nvQueue residencySetsSnapshot];
+        for (NVMTLResidencySet *rs in qSets) {
+            trackSet(rs);
+        }
+    }
+    if (_cbResidencySets) {
+        for (NVMTLResidencySet *rs in _cbResidencySets) {
+            trackSet(rs);
+        }
+    }
+}
+
 - (void)flushPendingGpfifoToStorage {
     [self flushPushBufferToGpfifoWithSync:NO];
     if (_pendingGpfifo.empty()) {
@@ -1185,24 +1425,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     }
     [self ensureSegmentBegunWithStorage:storage];
 
-    if (!_trackedResidencySets) {
-        _trackedResidencySets = YES;
-        if ([_nvQueue hasResidencySets]) {
-            NSArray<NVMTLResidencySet *> *qSets = [_nvQueue residencySetsSnapshot];
-            for (NVMTLResidencySet *rs in qSets) {
-                for (id alloc in [rs committedAllocationsSnapshot]) {
-                    [self trackResource:alloc access:kNVMTLResAccessReadWrite];
-                }
-            }
-        }
-        if (_cbResidencySets) {
-            for (NVMTLResidencySet *rs in _cbResidencySets) {
-                for (id alloc in [rs committedAllocationsSnapshot]) {
-                    [self trackResource:alloc access:kNVMTLResAccessReadWrite];
-                }
-            }
-        }
-    }
+    [self trackPendingResidencySets];
 
     // An event can split one command buffer into segments with different scratch requirements.
     NVMTLSlmAllocation slm {};
@@ -1323,12 +1546,29 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor {
+    _renderPassSkipCacheInval = NO;
     if (_hasEncodedWork) {
-        NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
-        if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+        if (_lastEncoderKind == NVMTLEncoderKind::Render) {
+            if (_pendingRenderHazardAll) {
+                NVMTLPushBuf *pb = [self ensurePushSpaceDwords:16u];
+                nvmtl_emit_render_stage_barrier(
+                    _nvDevice.hwInfo, pb, NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+                [self resetPendingRenderHazards];
+            }
+            _renderPassSkipCacheInval = YES;
+        } else if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
             nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+            nvmtl_emit_render_stage_barrier(
+                _nvDevice.hwInfo, pb, 0u, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+            [self resetPendingRenderHazards];
+            _renderPassSkipCacheInval = YES;
+        } else {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+            [self resetPendingRenderHazards];
+            _renderPassSkipCacheInval = YES;
         }
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
     }
     _computeHazardState.resetAll();
     _hasEncodedWork = YES;
@@ -1366,6 +1606,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     } else {
         nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
     }
+    [self resetPendingRenderHazards];
     _computeHazardState.resetAll();
 }
 
@@ -1416,6 +1657,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
         }
     }
+    [self resetPendingRenderHazards];
     _computeHazardState.resetAll();
     _hasEncodedWork = YES;
     _lastEncoderKind = NVMTLEncoderKind::Blit;
@@ -1439,6 +1681,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
         nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
     }
+    [self resetPendingRenderHazards];
+    _lastBoundColorCount = NVMTL_MAX_COLOR_TARGETS;
+    _renderPassSkipCacheInval = NO;
     _computeHazardState.resetAll();
     _hasEncodedWork = YES;
     _usedNonCopyEngine = YES;
@@ -1473,6 +1718,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    [self resetPendingRenderHazards];
     _computeHazardState.resetAll();
     [super encodeWaitForEvent:event value:value];
 }
@@ -1480,6 +1726,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    [self resetPendingRenderHazards];
     _computeHazardState.resetAll();
     [super encodeWaitForEvent:event value:value timeout:timeout];
 }
@@ -1487,6 +1734,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    [self resetPendingRenderHazards];
     _computeHazardState.resetAll();
     [super encodeConditionalAbortEvent:event];
 }
@@ -1500,6 +1748,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 
 - (void)commitAndReset {
+    [self trackPendingResidencySets];
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     [super commitAndReset];
@@ -1512,6 +1761,32 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         [_nvDevice commandBufferDidCommit];
     }
     [super commit];
+}
+
+- (void)nvEncodeTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier {
+    if (reportVa == 0u) {
+        return;
+    }
+    if (res) {
+        [self trackResource:res access:kNVMTLResAccessWrite];
+    }
+    nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [self ensurePushSpaceDwords:16u], reportVa, barrier ? true : false);
+}
+
+- (void)nvEncodeResolveTimestampsFromVa:(uint64_t)srcVa
+                                   toVa:(uint64_t)dstVa
+                                  count:(uint32_t)count
+                             backingRes:(nullable id)srcRes {
+    if (srcVa == 0u || dstVa == 0u || count == 0u) {
+        return;
+    }
+    [self markUsedGraphicsEngine];
+    if (srcRes) {
+        [self trackResource:srcRes access:kNVMTLResAccessRead];
+    }
+    NVMTLPushBuf *pb = [self ensurePushSpaceDwords:32u];
+    nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+    nvmtl_emit_resolve_timestamps(_nvDevice.hwInfo, pb, srcVa, dstVa, count);
 }
 
 @end
