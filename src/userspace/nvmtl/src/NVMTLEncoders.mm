@@ -5119,6 +5119,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     bool _invalidBindings;
     NSMutableArray *_sampleBufRefs;
     std::vector<NVMTLEndSampleOp> _endSampleOps;
+    NSMutableArray<NVMTLTexture *> *_subRectWritebacks;
 }
 
 - (MTLDispatchType)dispatchType {
@@ -5475,9 +5476,33 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                 continue;
             }
             const uint32_t acc = (numBindings == 0u) ? kNVMTLResAccessReadWrite : summary->texAcc[i];
-            [_cmdBuf trackResource:tex access:acc];
-            if ([tex isKindOfClass:sClsTex]) {
-                NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
+            NVMTLTexture *nvTex = [tex isKindOfClass:sClsTex] ? static_cast<NVMTLTexture *>(tex) : nil;
+            NVMTLTexture *root = nvTex.rootTexture;
+            const bool shadow = root.subRectShadowTex != nil;
+            // A write-only kernel may touch just part of the view. Preserve untouched
+            // pixels before copying the whole shadow back to the IOSurface.
+            const uint32_t access = shadow ? (acc | kNVMTLResAccessRead) : acc;
+            [_cmdBuf trackResource:tex access:access];
+            if (nvTex) {
+                if (shadow) {
+                    uint32_t curSeed = 0u;
+                    if (subRectIOSurfaceNeedsPull(root, &curSeed)) {
+                        NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:96u];
+                        emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pb, root, false);
+                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+                        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, true, true, false);
+                        root.subRectShadowSynced = YES;
+                        root.subRectLastSeed = curSeed;
+                    }
+                    if ((acc & kNVMTLResAccessWrite) != 0u) {
+                        if (!_subRectWritebacks) {
+                            _subRectWritebacks = [[NSMutableArray alloc] initWithCapacity:4];
+                        }
+                        if (![_subRectWritebacks containsObject:root]) {
+                            [_subRectWritebacks addObject:root];
+                        }
+                    }
+                }
                 const NVMTLTextureLayout *layout = nvTex.hwLayout;
                 if ((acc & kNVMTLResAccessWrite) != 0u && layout && layout->sample_count > 1u) {
                     hasWritableMsaaTex = true;
@@ -6357,6 +6382,18 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         nvmtl_emit_timestamp_compute(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
     }
     _endSampleOps.clear();
+    if (_subRectWritebacks.count > 0u) {
+        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:24u], true, true, false, false);
+        for (NVMTLTexture *root in _subRectWritebacks) {
+            [_cmdBuf trackResource:root access:kNVMTLResAccessWrite];
+            emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:64u], root, true);
+            root.subRectShadowSynced = YES;
+            root.subRectLastSeed = root.surfaceRef ? IOSurfaceGetSeed(root.surfaceRef) : 0u;
+        }
+        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:24u]);
+        [_subRectWritebacks removeAllObjects];
+        _subRectWritebacks = nil;
+    }
     for (uint32_t mask = _boundBufMask; mask != 0u; mask &= mask - 1u) {
         _csBufObjs[__builtin_ctz(mask)] = nil;
     }
